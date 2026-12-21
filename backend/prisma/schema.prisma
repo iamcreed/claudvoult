@@ -1,0 +1,289 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  ADMIN
+  USER
+  VIEWER
+}
+
+enum NodeStatus {
+  HEALTHY
+  DEGRADED
+  OFFLINE
+}
+
+enum ReplicaStatus {
+  HEALTHY
+  CORRUPT
+  MISSING
+  SYNCING
+}
+
+enum UploadSessionStatus {
+  ACTIVE
+  COMPLETING
+  COMPLETED
+  EXPIRED
+  FAILED
+  CANCELLED
+}
+
+enum ChunkUploadStatus {
+  UPLOADED
+  FAILED
+}
+
+enum SharePermission {
+  VIEW
+  DOWNLOAD
+  EDIT
+}
+
+enum JobStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+model User {
+  id                String          @id @default(uuid())
+  email             String          @unique
+  name              String
+  passwordHash      String
+  role              UserRole        @default(USER)
+  storageQuotaBytes BigInt          @default(1073741824) // 1 GB default
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  folders           Folder[]
+  files             File[]
+  fileVersions      FileVersion[]
+  uploadSessions    UploadSession[]
+  sharesCreated     FileShare[]     @relation("SharesCreated")
+  sharesReceived    FileShare[]     @relation("SharesReceived")
+  auditLogs         AuditLog[]
+}
+
+model Folder {
+  id         String          @id @default(uuid())
+  name       String
+  ownerId    String
+  parentId   String?
+  path       String
+  isDeleted  Boolean         @default(false)
+  deletedAt  DateTime?
+  createdAt  DateTime        @default(now())
+  updatedAt  DateTime        @updatedAt
+
+  owner      User            @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  parent     Folder?         @relation("FolderHierarchy", fields: [parentId], references: [id], onDelete: SetNull)
+  children   Folder[]        @relation("FolderHierarchy")
+  files      File[]
+  uploads    UploadSession[]
+
+  @@index([ownerId, parentId])
+  @@index([ownerId, isDeleted])
+}
+
+model File {
+  id                String        @id @default(uuid())
+  name              String
+  folderId          String?
+  ownerId           String
+  mimeType          String
+  currentVersionId  String?
+  isPrivate         Boolean       @default(true)
+  isDeleted         Boolean       @default(false)
+  deletedAt         DateTime?
+  tags              String        @default("[]")
+  replicationFactor Int           @default(2)
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  owner             User          @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  folder            Folder?       @relation(fields: [folderId], references: [id], onDelete: SetNull)
+  versions          FileVersion[]
+  shares            FileShare[]
+
+  @@index([ownerId, folderId, isDeleted])
+  @@index([ownerId, isDeleted])
+}
+
+model FileVersion {
+  id             String             @id @default(uuid())
+  fileId         String
+  versionNumber  Int
+  sizeBytes      BigInt
+  sha256Hash     String
+  totalChunks    Int
+  chunkSizeBytes Int
+  createdById    String
+  createdAt      DateTime           @default(now())
+
+  file           File               @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  createdBy      User               @relation(fields: [createdById], references: [id])
+  chunks         FileVersionChunk[]
+
+  @@unique([fileId, versionNumber])
+  @@index([sha256Hash])
+}
+
+model Chunk {
+  hash         String             @id
+  sizeBytes    Int
+  refCount     Int                @default(1)
+  createdAt    DateTime           @default(now())
+
+  versionRefs  FileVersionChunk[]
+  replicas     ChunkReplica[]
+}
+
+model FileVersionChunk {
+  id          String      @id @default(uuid())
+  versionId   String
+  chunkIndex  Int
+  chunkHash   String
+  offsetBytes BigInt
+  sizeBytes   Int
+
+  version     FileVersion @relation(fields: [versionId], references: [id], onDelete: Cascade)
+  chunk       Chunk       @relation(fields: [chunkHash], references: [hash])
+
+  @@unique([versionId, chunkIndex])
+  @@index([chunkHash])
+}
+
+model StorageNode {
+  id               String         @id
+  name             String
+  endpoint         String
+  bucket           String
+  region           String         @default("us-east-1")
+  status           NodeStatus     @default(HEALTHY)
+  capacityBytes    BigInt
+  usedBytes        BigInt         @default(0)
+  virtualNodes     Int            @default(150)
+  lastHeartbeatAt  DateTime       @default(now())
+  latencyMs        Int            @default(5)
+  simulatedFailure Boolean        @default(false)
+  createdAt        DateTime       @default(now())
+
+  replicas         ChunkReplica[]
+
+  @@index([status])
+}
+
+model ChunkReplica {
+  id                 String        @id @default(uuid())
+  chunkHash          String
+  nodeId             String
+  storageKey         String
+  status             ReplicaStatus @default(HEALTHY)
+  checksumVerifiedAt DateTime      @default(now())
+  createdAt          DateTime      @default(now())
+
+  chunk              Chunk         @relation(fields: [chunkHash], references: [hash], onDelete: Cascade)
+  node               StorageNode   @relation(fields: [nodeId], references: [id], onDelete: Cascade)
+
+  @@unique([chunkHash, nodeId])
+  @@index([nodeId, status])
+}
+
+model UploadSession {
+  id                String              @id @default(uuid())
+  userId            String
+  folderId          String?
+  fileId            String?
+  filename          String
+  mimeType          String
+  totalSizeBytes    BigInt
+  chunkSizeBytes    Int
+  totalChunks       Int
+  expectedFileHash  String?
+  replicationFactor Int                 @default(2)
+  status            UploadSessionStatus @default(ACTIVE)
+  bytesUploaded     BigInt              @default(0)
+  errorMessage      String?
+  expiresAt         DateTime
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+
+  user              User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  folder            Folder?             @relation(fields: [folderId], references: [id], onDelete: SetNull)
+  chunks            UploadChunkRecord[]
+
+  @@index([userId, status])
+  @@index([status, expiresAt])
+}
+
+model UploadChunkRecord {
+  id         String            @id @default(uuid())
+  sessionId  String
+  chunkIndex Int
+  chunkHash  String
+  sizeBytes  Int
+  status     ChunkUploadStatus @default(UPLOADED)
+  receivedAt DateTime          @default(now())
+
+  session    UploadSession     @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, chunkIndex])
+}
+
+model FileShare {
+  id               String          @id @default(uuid())
+  fileId           String
+  sharedById       String
+  sharedWithUserId String?
+  shareToken       String?         @unique
+  permission       SharePermission @default(DOWNLOAD)
+  expiresAt        DateTime?
+  maxDownloads     Int?
+  downloadCount    Int             @default(0)
+  isRevoked        Boolean         @default(false)
+  createdAt        DateTime        @default(now())
+
+  file             File            @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  sharedBy         User            @relation("SharesCreated", fields: [sharedById], references: [id])
+  sharedWithUser   User?           @relation("SharesReceived", fields: [sharedWithUserId], references: [id])
+
+  @@index([fileId])
+  @@index([sharedWithUserId])
+}
+
+model AuditLog {
+  id           String   @id @default(uuid())
+  userId       String?
+  action       String
+  resourceType String
+  resourceId   String
+  details      String   @default("{}")
+  severity     String   @default("INFO")
+  createdAt    DateTime @default(now())
+
+  user         User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt])
+  @@index([action])
+}
+
+model BackgroundJob {
+  id          String    @id @default(uuid())
+  type        String
+  payload     String
+  status      JobStatus @default(PENDING)
+  attempts    Int       @default(0)
+  error       String?
+  createdAt   DateTime  @default(now())
+  processedAt DateTime?
+
+  @@index([status, createdAt])
+}

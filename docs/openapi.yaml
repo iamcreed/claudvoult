@@ -1,0 +1,312 @@
+openapi: 3.0.3
+info:
+  title: CloudVault Distributed File Storage API
+  version: 1.0.0
+  description: >
+    Distributed cloud file storage API supporting chunked resumable uploads,
+    SHA-256 content-addressable deduplication, consistent-hash replica placement,
+    file versioning, RBAC, signed download URLs, and automated failure recovery.
+servers:
+  - url: http://localhost:4000/api
+    description: Local API Server
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+paths:
+  /health:
+    get:
+      summary: Service & cluster health check
+      responses:
+        '200':
+          description: Cluster health summary
+  /auth/register:
+    post:
+      summary: Register a new user account
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, name, password]
+              properties:
+                email: { type: string, format: email }
+                name: { type: string }
+                password: { type: string, minLength: 6 }
+      responses:
+        '201':
+          description: User created with JWT token
+  /auth/login:
+    post:
+      summary: Authenticate user and obtain JWT
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+      responses:
+        '200':
+          description: Authenticated user & token
+  /auth/me:
+    get:
+      security: [{ bearerAuth: [] }]
+      summary: Get current user profile and logical quota usage
+      responses:
+        '200':
+          description: Current user info
+  /uploads/initiate:
+    post:
+      security: [{ bearerAuth: [] }]
+      summary: Initiate a chunked resumable upload session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [filename, mimeType, totalSizeBytes]
+              properties:
+                filename: { type: string }
+                mimeType: { type: string }
+                totalSizeBytes: { type: integer }
+                chunkSizeBytes: { type: integer }
+                folderId: { type: string, nullable: true }
+                fileId: { type: string, nullable: true }
+                expectedFileHash: { type: string, nullable: true }
+                replicationFactor: { type: integer, minimum: 1, maximum: 5 }
+      responses:
+        '201':
+          description: Upload session created with missingChunkIndices
+  /uploads/{sessionId}:
+    get:
+      security: [{ bearerAuth: [] }]
+      summary: Query upload session status and missing chunks for resume
+      parameters:
+        - in: path
+          name: sessionId
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Session progress & missing chunk indices
+    delete:
+      security: [{ bearerAuth: [] }]
+      summary: Cancel an active upload session
+      parameters:
+        - in: path
+          name: sessionId
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Session cancelled
+  /uploads/{sessionId}/chunks/{chunkIndex}:
+    put:
+      security: [{ bearerAuth: [] }]
+      summary: Upload a single binary chunk with optional x-chunk-sha256 checksum header
+      parameters:
+        - in: path
+          name: sessionId
+          required: true
+          schema: { type: string }
+        - in: path
+          name: chunkIndex
+          required: true
+          schema: { type: integer }
+        - in: header
+          name: x-chunk-sha256
+          required: false
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: Chunk verified, deduplicated, and replicated
+  /uploads/{sessionId}/complete:
+    post:
+      security: [{ bearerAuth: [] }]
+      summary: Verify full-file SHA-256 and commit immutable file version
+      parameters:
+        - in: path
+          name: sessionId
+          required: true
+          schema: { type: string }
+      responses:
+        '201':
+          description: File version committed
+  /files:
+    get:
+      security: [{ bearerAuth: [] }]
+      summary: List folders, files, and shared files
+      responses:
+        '200':
+          description: Workspace file listing
+  /files/{id}:
+    get:
+      security: [{ bearerAuth: [] }]
+      summary: Inspect file metadata, version history, chunk placement, and shares
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Detailed file metadata
+    delete:
+      security: [{ bearerAuth: [] }]
+      summary: Soft-delete file to trash or permanently delete with chunk GC
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+        - in: query
+          name: permanent
+          schema: { type: boolean }
+      responses:
+        '200':
+          description: Deletion result
+  /files/{id}/download:
+    get:
+      security: [{ bearerAuth: [] }]
+      summary: Download file (or specific version) with transparent replica failover
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+        - in: query
+          name: versionId
+          schema: { type: string }
+      responses:
+        '200':
+          description: Binary file stream
+  /files/{id}/signed-url:
+    post:
+      security: [{ bearerAuth: [] }]
+      summary: Generate HMAC-SHA256 time-limited signed download URL
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Signed download URL and expiration
+  /files/signed-download:
+    get:
+      summary: Download via HMAC-signed URL token
+      parameters:
+        - in: query
+          name: token
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Verified binary stream
+  /files/{id}/versions/{versionId}/restore:
+    post:
+      security: [{ bearerAuth: [] }]
+      summary: Restore an earlier immutable file version as a new latest version
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+        - in: path
+          name: versionId
+          required: true
+          schema: { type: string }
+      responses:
+        '201':
+          description: Restored file version
+  /files/{id}/shares/user:
+    post:
+      security: [{ bearerAuth: [] }]
+      summary: Share private file with another user
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        '201':
+          description: User ACL share created
+  /files/{id}/shares/link:
+    post:
+      security: [{ bearerAuth: [] }]
+      summary: Create time-limited / download-limited share link
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        '201':
+          description: Share link created
+  /cluster/topology:
+    get:
+      security: [{ bearerAuth: [] }]
+      summary: View storage nodes and consistent hash ring distribution
+      responses:
+        '200':
+          description: Topology overview
+  /cluster/nodes:
+    post:
+      security: [{ bearerAuth: [] }]
+      summary: Register a new storage node (ADMIN only)
+      responses:
+        '201':
+          description: Node registered
+  /cluster/nodes/{id}/simulate-failure:
+    post:
+      security: [{ bearerAuth: [] }]
+      summary: Simulate node crash and trigger automatic replica recovery (ADMIN only)
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Failure simulated & recovery executed
+  /cluster/nodes/{id}/recover:
+    post:
+      security: [{ bearerAuth: [] }]
+      summary: Recover an offline storage node back into the hash ring (ADMIN only)
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Node recovered
+  /cluster/scrub:
+    post:
+      security: [{ bearerAuth: [] }]
+      summary: Trigger cluster-wide SHA-256 integrity scrub & auto-repair (ADMIN only)
+      responses:
+        '200':
+          description: Scrub report
+  /dashboard:
+    get:
+      security: [{ bearerAuth: [] }]
+      summary: Aggregate storage metrics, node health, activity, and failed uploads
+      responses:
+        '200':
+          description: Dashboard metrics
